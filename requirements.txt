@@ -1,0 +1,7 @@
+dissect.target==3.25.1
+dissect.cim==3.13
+dissect.shellitem==3.13
+signify==0.9.3
+mscerts==2026.11.17
+magika==1.0.3
+pyinstaller==6.22.3

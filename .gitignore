@@ -1,0 +1,11 @@
+venv/
+build/
+Release/
+Results/
+__pycache__/
+config.ini
+vt_cache.json
+CLAUDE.md
+backup/
+testing/
+*_20??????_??????/
