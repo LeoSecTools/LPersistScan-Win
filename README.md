@@ -13,6 +13,10 @@ LPersistScan-Win.exe C:
 
 About **5 minutes** for a full Windows 11 scan, including hashing, signature checks and VirusTotal.
 
+> **Human-designed, AI-developed**
+> - **Algorithms, architecture and testing: human.** The detection logic and design choices were made by a forensic analyst. Every rule was validated on real systems and forensic images, false positives included.
+> - **Development: AI.** The code was written by an AI assistant (Claude, Anthropic), under the author's direction.
+
 ---
 
 ## Why not Autoruns?
