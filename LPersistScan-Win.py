@@ -26,6 +26,8 @@ from magika import Magika
 from signify.authenticode import AuthenticodeFile, CertificateTrustList
 from signify.authenticode.cert_store import LEGACY_TRUSTED_CERTIFICATE_STORE, TRUSTED_CERTIFICATE_STORE_NO_CTL
 from signify.exceptions import AuthenticodeNotSignedError
+from signify.pkcs7 import SignedData
+from signify.x509 import Certificate, CertificateStore
 
 RELAXED_STORE = TRUSTED_CERTIFICATE_STORE_NO_CTL | LEGACY_TRUSTED_CERTIFICATE_STORE
 # Folder of the script, or of the PyInstaller exe (inside the exe, __file__ points to _internal):
@@ -39,6 +41,22 @@ for cls, attr in [(asn1crypto.x509.Name, "hashable"), (CertificateTrustList, "_s
     cached = functools.cached_property(getattr(cls, attr).fget)
     cached.__set_name__(cls, attr)
     setattr(cls, attr, cached)
+
+# Intermediate CA certificates of the scanned system, filled in each worker by init_worker(). A signed file may
+# omit its intermediate certificate: Windows completes the chain from its "CA" store, while signify only knows
+# the file's certificates and says Invalid. They are added as untrusted certificates: the chain must still end
+# at a trusted root of mscerts.
+INTERMEDIATES = CertificateStore()
+_create_verification_context = SignedData._create_verification_context
+
+
+def _with_intermediates(self, *args, **kwargs):
+    context = _create_verification_context(self, *args, **kwargs)
+    context.add_store(INTERMEDIATES)
+    return context
+
+
+SignedData._create_verification_context = _with_intermediates
 
 # Registry persistences, Autoruns (Sysinternals) categories.
 # (persistence_type, key, value, depth, clsid)
@@ -384,6 +402,28 @@ def init_worker(image):
     global worker_target, worker_magika
     worker_target = open_target(image)
     worker_magika = Magika()
+    INTERMEDIATES.extend(read_intermediates(worker_target))
+
+
+def read_intermediates(target):
+    # "Intermediate Certification Authorities" stores of the image: machine and each user.
+    # Registry Blob = properties (id u32, reserved u32, length u32, data); property 32 = DER certificate.
+    certs = []
+    for store in (r"HKLM\SOFTWARE\Microsoft\SystemCertificates\CA\Certificates",
+                  r"HKCU\Software\Microsoft\SystemCertificates\CA\Certificates"):
+        for key in reg_keys(target, store):
+            for entry in key.subkeys():
+                try:
+                    blob, pos = entry.value("Blob").value, 0
+                    while pos + 12 <= len(blob):
+                        prop, length = int.from_bytes(blob[pos:pos + 4], "little"), int.from_bytes(blob[pos + 8:pos + 12], "little")
+                        if prop == 32:
+                            certs.append(Certificate.from_der(blob[pos + 12:pos + 12 + length]))
+                            break
+                        pos += 12 + length
+                except Exception:
+                    continue
+    return certs
 
 
 def read_catalog(path):
