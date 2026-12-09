@@ -1015,14 +1015,17 @@ def main():
             with open(cache_path, "w", encoding="utf-8") as fh:
                 json.dump(cache, fh)
 
-    # Signatures, each file once. File listed in a catalog (its 20/32-byte hash is in it):
-    # the catalog is authoritative, as for Windows. Otherwise, the file's embedded signature.
+    # Signatures, each file once. A valid catalog or a valid embedded signature is enough.
+    # File listed in a catalog (its 20/32-byte hash is in it): the catalog is checked first, once for all
+    # the files it covers (most Windows files have no embedded signature). Otherwise, or if the catalog
+    # is Invalid, the file's embedded signature decides.
     signatures = {}
     replaced_of = {}  # replaced file -> reason
     sha256_of = {}
     group_of = {}  # Magika group of each file
     times_of = {}  # file -> [creation, modification, MFT change] (UTC)
     paths_of = {}   # authoritative catalog or file -> covered files
+    hashes_of = {}  # file covered by a catalog -> its hashes (embedded check if the catalog is Invalid)
     pending = set()  # authoritative catalogs or files whose signature check is running
     done = {}        # authoritative catalog or file -> (status, publisher)
     finished = queue.SimpleQueue()  # (catalog or file, result), filled by the Pool after each finished check
@@ -1043,6 +1046,22 @@ def main():
         if result[0] in ("Unsigned", "Invalid"):
             submit_vt(path)
 
+    def launch_check(signer, hashes):
+        # Callbacks run in a Pool thread: they only fill the queue, processed in collect_signatures()
+        pending.add(signer)
+        pool.apply_async(check_signature, ((signer, hashes),),
+                         callback=lambda result, s=signer: finished.put((s, result)),
+                         error_callback=lambda e, s=signer: finished.put((s, ("Unknown", ""))))
+
+    def apply_result(path, signer, result):
+        # Catalog not trusted (e.g. signed by a self-generated root added by a driver installer):
+        # the file's own embedded signature decides
+        if signer != path and result[0] == "Invalid":
+            paths_of[path] = [path]
+            launch_check(path, hashes_of.pop(path))
+        else:
+            set_signature(path, result)
+
     def collect_signatures(wait):
         # Finished checks (all of them if wait): result applied to the covered files, then VirusTotal
         while pending and (wait or not finished.empty()):
@@ -1050,7 +1069,7 @@ def main():
             pending.discard(signer)
             done[signer] = result
             for path in paths_of[signer]:
-                set_signature(path, result)
+                apply_result(path, signer, result)
 
     # Hash -> signature -> VirusTotal as a pipeline: each authoritative catalog or file is checked (once)
     # as soon as the first file it covers is hashed. Signature tasks queue after the hashes in the Pool,
@@ -1072,15 +1091,14 @@ def main():
             replaced_of[path] = f"Replaced binary (catalog name: {', '.join(sorted(expected))})"
         cat = next((catalogs[d] for d in hashes.values() if d in catalogs), None)
         signer = cat or path
-        paths_of.setdefault(signer, []).append(path)
+        if cat:
+            hashes_of[path] = hashes
         if signer in done:
-            set_signature(path, done[signer])
-        elif signer not in pending:
-            # Callbacks run in a Pool thread: they only fill the queue, processed here
-            pending.add(signer)
-            pool.apply_async(check_signature, ((signer, None if cat else hashes),),
-                             callback=lambda result, s=signer: finished.put((s, result)),
-                             error_callback=lambda e, s=signer: finished.put((s, ("Unknown", ""))))
+            apply_result(path, signer, done[signer])
+        else:
+            paths_of.setdefault(signer, []).append(path)
+            if signer not in pending:
+                launch_check(signer, None if cat else hashes)
         collect_signatures(wait=False)
     step("file hashes")
     collect_signatures(wait=True)
