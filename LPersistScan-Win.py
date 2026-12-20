@@ -1,4 +1,5 @@
 import argparse
+import atexit
 import concurrent.futures
 import csv
 import ctypes
@@ -11,6 +12,7 @@ import multiprocessing
 import os
 import queue
 import re
+import subprocess
 import sys
 import time
 import urllib.error
@@ -21,6 +23,7 @@ from datetime import datetime
 from dissect.target import Target, volume
 from dissect.target.exceptions import PluginError, RegistryError
 import asn1crypto.x509
+import pefile
 from dissect.util.stream import BufferedStream
 from magika import Magika
 from signify.authenticode import AuthenticodeFile, CertificateTrustList
@@ -29,6 +32,7 @@ from signify.exceptions import AuthenticodeNotSignedError
 from signify.pkcs7 import SignedData
 from signify.x509 import Certificate, CertificateStore
 
+VERSION = "1.2.0"  # also read by build.bat to name the release zip
 RELAXED_STORE = TRUSTED_CERTIFICATE_STORE_NO_CTL | LEGACY_TRUSTED_CERTIFICATE_STORE
 # Folder of the script, or of the PyInstaller exe (inside the exe, __file__ points to _internal):
 # lolbas.json, config.ini, vt_cache.json and Results live there.
@@ -217,9 +221,20 @@ TOKEN_RE = re.compile(
     r'|([^\s",;=]+)'
 )
 FILE_RE = re.compile(r"\.[A-Za-z][A-Za-z0-9]{1,3}$")
+# Extensions of the PE files (MZ) shipped in System32 / SysWOW64: any other one on a PE is a disguise
+PE_EXTENSIONS = {".exe", ".dll", ".sys", ".cpl", ".ax", ".rs", ".tlb", ".scr", ".ocx", ".acm", ".com", ".tsp",
+                 ".drv", ".efi", ".rll", ".iec", ".ime", ".mui"}
 PROGRAM_FILES_RE = re.compile(r"[A-Za-z]:\\Program Files(?: \(x86\))?\\", re.IGNORECASE)
+# Default PATHEXT: extensions tried, in this order, for a name without one (cmd, start, ShellExecute)
+DEFAULT_PATHEXT = ".COM;.EXE;.BAT;.CMD;.VBS;.VBE;.JS;.JSE;.WSF;.WSH;.MSC"
 
-# Suspicious_Detection.csv: commands whose payload leaves no file on disk
+# Reasons giving the "Suspicious (High)" level (prefixes: some reasons end with details).
+# Other reasons are Medium, except a VirusTotal score: > 10 High, 5 to 10 Medium, below 5 Low.
+HIGH_REASONS = ("LOLBin commandline", "LOLBAS technique", "Encoded PowerShell", "URL", "Inline WMI script",
+                "IFEO / SilentProcessExit hijack", "Replaced binary", "LOLBin with unsigned payload",
+                "Modified PATHEXT (order changed)")
+
+# Suspicious commandlines: commands whose payload leaves no file on disk
 # (files on disk are analysed separately: hash, signature, VT).
 # Always suspicious rules: (reason, pattern searched in the commandline)
 SUSPICIOUS_RULES = [
@@ -256,12 +271,12 @@ WINDOWS_ENV_VARS = {
 # Variables present by default in HKCU\Environment (not counted as a redefinition)
 USER_DEFAULT_ENV = {"temp", "tmp", "path", "onedrive", "onedriveconsumer", "onedrivecommercial"}
 # Known legitimate commandlines, excluded from suspicious commandlines (exact match, case-insensitive).
-# They stay in the main CSV. One line per commandline to add.
+# They stay in the CSV. One line per commandline to add.
 SUSPICIOUS_WHITELIST = {c.lower() for c in [
     r'C:\Windows\SysWOW64\mshta.exe "%1" {1E460BD7-F1C3-4B2E-88BF-4E770A288AF5}%U{1E460BD7-F1C3-4B2E-88BF-4E770A288AF5} %*',
     r"C:\Program Files\Microsoft Office\root\Office16\ADDINS\EduWorks Data Streamer Add-In\MicrosoftDataStreamerforExcel.vsto|vstolocal",
 ]}
-# Legitimate Windows commandlines removed from both CSVs (exact match, case-insensitive): fileless noise
+# Legitimate Windows commandlines removed from the CSV (exact match, case-insensitive): fileless noise
 IGNORED_COMMANDLINES = {c.lower() for c in [
     "/UserInstall",  # Active Setup StubPath
     "U",             # Active Setup StubPath
@@ -283,6 +298,10 @@ def extract_paths(commandline):
     tokens = [t.strip() for t in tokens if t.strip()]
     # Switch with a value (e.g. -m:aeinv.dll, /i:C:\x.sct): keep only the value
     args = [re.sub(r"^[/-]\w+:", "", t) for t in tokens[1:]]
+    # Not a Windows path (e.g. an inline script containing a "\"): a character forbidden in paths
+    # (kernel prefixes \??\ and \\?\ aside), or a name longer than the NTFS limit of 255 characters
+    args = [t for t in args if not re.search(r'[<>|*?"]', t.replace("\\??\\", "").replace("\\\\?\\", ""))
+            and all(len(s) <= 255 for s in t.split("\\"))]
     return tokens[:1] + [t for t in args if ("\\" in t or FILE_RE.search(t)) and "://" not in t]
 
 
@@ -312,7 +331,7 @@ def build_env(target, sid, drive):
     return env
 
 
-def resolve_file_path(target, path, env, windir, drive, search_dirs, wow):
+def resolve_file_path(target, path, env, windir, drive, search_dirs, wow, exts, cwd):
     # File URI (e.g. Office VSTO manifest "file:///C:/x.vsto|vstolocal")
     if path.lower().startswith("file:///"):
         path = path[8:].split("|")[0]
@@ -325,15 +344,18 @@ def resolve_file_path(target, path, env, windir, drive, search_dirs, wow):
         path = windir + path[11:]
     elif path.startswith("\\") and not path.startswith("\\\\"):  # root of the system drive (e.g. \Windows\...)
         path = drive + path
-    # relative to the Windows folder (e.g. System32\drivers\...); an unknown variable is left as is
+    # Relative path: from the process working directory (cwd), else from the Windows folder
+    # (kernel and SCM form, e.g. System32\drivers\...); an unknown variable is left as is
     elif "\\" in path and path[1:2] != ":" and not path.startswith(("\\", "%")):
-        path = windir + "\\" + path
+        candidates = [os.path.normpath(base + "\\" + path) for base in ([cwd] if cwd else []) + [windir]]
+        path = next((c for c in candidates if c.rpartition("\\")[2].lower()
+                     in list_dir(target, c.rpartition("\\")[0].lower())), candidates[0])
 
     # Binary without a path: searched like Windows does, first in the user profile
     # (its default working folder), then System32, System, Windows and the PATH.
-    # Without an extension, Windows adds .exe (process) or .dll (library).
+    # Without an extension, the extensions of exts are tried in order, in each folder.
     if path and "\\" not in path:
-        names = [path] if "." in path else [path + ".exe", path + ".dll"]
+        names = [path] if "." in path else [path + ext for ext in exts]
         folders = ([env["%userprofile%"]] if "%userprofile%" in env else []) + search_dirs
         path = next((folder.rstrip("\\") + "\\" + name for folder in folders for name in names
                      if name.lower() in list_dir(target, folder.rstrip("\\").lower())), path)
@@ -350,6 +372,14 @@ def resolve_file_path(target, path, env, windir, drive, search_dirs, wow):
             path = windir + "\\SysWOW64\\" + path[len(windir) + 10:]
         elif path.lower().startswith(windir.lower() + "\\sysnative\\"):
             path = windir + "\\System32\\" + path[len(windir) + 11:]
+
+    # Full path without an extension (e.g. service ImagePath "%SystemRoot%\System32\ibtsiva"):
+    # like Windows, the extensions of exts are tried in order when the name itself does not exist
+    folder, _, name = path.rpartition("\\")
+    if folder and name and "." not in name:
+        content = list_dir(target, folder.lower())
+        if name.lower() not in content:
+            path = next((path + ext for ext in exts if (name + ext).lower() in content), path)
     return path
 
 
@@ -469,7 +499,8 @@ def worker_path(path):
 
 
 def file_hashes(path):
-    # (path, Authenticode hashes, SHA256 of the whole file, Magika group, timestamps, status if missing or unreadable)
+    # (path, Authenticode hashes, SHA256 of the whole file, Magika group, timestamps, CompanyName,
+    #  status if missing or unreadable)
     # The Authenticode hash excludes the signature: VirusTotal expects the SHA256 of the whole file.
     # Magika group (executable, code, text...): type deduced from the content, not the extension (DLL named .log).
     # Timestamps read from $STANDARD_INFORMATION: dissect's stat() puts creation in st_ctime
@@ -490,12 +521,21 @@ def file_hashes(path):
             # MZ file that is not a PE (e.g. 16-bit NE DLLs of SysWOW64: ole2disp.dll): no Authenticode hash,
             # Windows catalogs list the hash of the whole file, as for any non-PE file
             hashes = {"sha1": hashlib.sha1(data).digest(), "sha256": hashlib.sha256(data).digest()}
-        return path, hashes, sha256, group, times, None
+        # CompanyName of the VERSIONINFO resource: only the resource directory is parsed
+        try:
+            pe = pefile.PE(data=data, fast_load=True)
+            pe.parse_data_directories(directories=[pefile.DIRECTORY_ENTRY["IMAGE_DIRECTORY_ENTRY_RESOURCE"]])
+            company = next((v.decode(errors="replace").strip() for fi in getattr(pe, "FileInfo", []) for f in fi
+                            for st in getattr(f, "StringTable", []) for k, v in st.entries.items()
+                            if k == b"CompanyName"), "")
+        except Exception:
+            company = ""  # not a PE (script, NE file...)
+        return path, hashes, sha256, group, times, company, None
     except FileNotFoundError:
-        return path, None, "", "", ["", "", ""], ("File not found", "")
+        return path, None, "", "", ["", "", ""], "", ("File not found", "")
     except Exception:
         # Unreadable file (e.g. folder, empty or unresolved path)
-        return path, None, "", "", ["", "", ""], ("Unknown", "")
+        return path, None, "", "", ["", "", ""], "", ("Unknown", "")
 
 
 
@@ -539,11 +579,14 @@ def check_signature(task):
         return "Unknown", ""
 
 
-def reg_keys(target, path):
+def reg_keys(target, path, regback=False):
     # Like registry.keys(), but only on the CurrentControlSet: keys() walks every ControlSet00x
     # and duplicates entries. HKCU returns one key per user.
+    # dissect also loads the config\RegBack hives when they are not empty (old backup copy, e.g. on a server)
+    # in the same collection: only the live keys are returned, or only the RegBack ones (regback=True).
     try:
-        return list(target.registry.key(path))
+        return [k for k in target.registry.key(path)
+                if ("\\regback\\" in str(getattr(k.hive, "filepath", "")).replace("/", "\\").lower()) == regback]
     except RegistryError:
         return []
 
@@ -563,7 +606,9 @@ def resolve_clsid(target, name, sid):
     # Machine entry (sid=None): Windows looks in HKCR, which merges the logged-on user's classes with
     # the machine's. A per-user installed class (e.g. OneDrive) only exists in that user's classes:
     # so every user's classes are checked last.
-    machine = [r"HKLM\SOFTWARE\Classes", r"HKLM\SOFTWARE\Classes\Wow6432Node"]
+    # Office Click-to-Run registers its classes (e.g. Excel add-ins) in its own virtual registry
+    c2r = r"HKLM\SOFTWARE\Microsoft\Office\ClickToRun\REGISTRY\MACHINE\Software\Classes"
+    machine = [r"HKLM\SOFTWARE\Classes", r"HKLM\SOFTWARE\Classes\Wow6432Node", c2r, rf"{c2r}\Wow6432Node"]
     if sid:
         roots = [rf"HKEY_USERS\{sid}\Software\Classes"] + machine
     else:
@@ -574,7 +619,7 @@ def resolve_clsid(target, name, sid):
         for server in ("InprocServer32", "LocalServer32"):
             if clsid and (path := reg_value(target, rf"{root}\CLSID\{clsid}\{server}", "(Default)")):
                 return path
-    return name  # unresolved: keep the CLSID / ProgID so the analyst sees it
+    return ""  # unregistered class: nothing is loaded, so no row
 
 
 def wmi_value(instance, name):
@@ -588,11 +633,27 @@ def wmi_value(instance, name):
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Forensic scan of Windows persistences")
+    # ANSI colors: the classic console (conhost, e.g. the UAC relaunch window) needs VT processing enabled
+    kernel32 = ctypes.windll.kernel32
+    console_mode = ctypes.c_uint()
+    if kernel32.GetConsoleMode(kernel32.GetStdHandle(-11), ctypes.byref(console_mode)):
+        kernel32.SetConsoleMode(kernel32.GetStdHandle(-11), console_mode.value | 0x4)  # ENABLE_VIRTUAL_TERMINAL_PROCESSING
+    print(f"LPersistScan-Win v{VERSION} | LeoSecTools (https://github.com/LeoSecTools/LPersistScan-Win)\n")
+    # Usage with examples: argparse also prints it on a missing argument
+    parser = argparse.ArgumentParser(
+        description="Forensic scan of Windows persistences",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        usage="%(prog)s [-h] [-o OUTPUT] image\n\n"
+              "examples:\n"
+              "  %(prog)s C:                live system (administrator console)\n"
+              "  %(prog)s E:                mounted drive holding a Windows installation (administrator console)\n"
+              "  %(prog)s D:\\case\\disk.E01  E01 disk image\n"
+              "  %(prog)s C: -o D:\\results  results in D:\\results instead of Results next to the tool\n")
     parser.add_argument("image", help="E01 image or drive letter (e.g. disk.E01, C:, E:)")
     parser.add_argument("-o", "--output", default=os.path.join(BASE_DIR, "Results"),
                         help="Folder where the COMPUTERNAME_timestamp results folder is created "
                              "(default: Results next to the script)")
+    parser.add_argument("--elevated", action="store_true", help=argparse.SUPPRESS)  # set by the UAC relaunch
     args = parser.parse_args()
     start = time.monotonic()
     last_step = start
@@ -604,9 +665,47 @@ def main():
         print(f"[time] {name}: {now - last_step:.1f} s")
         last_step = now
 
-    # Raw volume read (\\.\X:): requires an elevated process (admin or SYSTEM)
+    # Raw volume read (\\.\X:): requires an elevated process (admin or SYSTEM). Otherwise relaunched elevated
+    # (UAC prompt) in a new console window, which pauses at exit so the output can be read.
     if re.fullmatch(r"[A-Za-z]:\\?", args.image) and not ctypes.windll.shell32.IsUserAnAdmin():
-        sys.exit("Administrator rights required to scan a drive letter.")
+        command = [] if getattr(sys, "frozen", False) else [os.path.abspath(__file__)]
+        command += [args.image, "-o", os.path.abspath(args.output), "--elevated"]
+        if ctypes.windll.shell32.ShellExecuteW(None, "runas", sys.executable,
+                                               subprocess.list2cmdline(command), None, 1) <= 32:
+            sys.exit("Administrator rights required to scan a drive letter.")
+        sys.exit("Scan relaunched with administrator rights in a new window.")
+    if args.elevated:
+        atexit.register(input, "\nPress Enter to close...")
+
+    # VirusTotal keys (config.ini next to the tool), read first: without one, a box says how to get a free key
+    # before the scan starts (ASCII only: the output may be redirected to a file)
+    config = {}
+    config_path = os.path.join(BASE_DIR, "config.ini")
+    if os.path.exists(config_path):
+        with open(config_path, encoding="utf-8") as fh:
+            config = {k.strip(): v.strip() for k, v in (line.split("=", 1) for line in fh if "=" in line)}
+    vt_keys = [k.strip() for k in config.get("VIRUSTOTAL_API_KEYS", "").split(",") if k.strip()]
+    if not vt_keys:
+        lines = ["WARNING: no VirusTotal API key",
+                 "",
+                 "Files will only be checked against the local cache.",
+                 "Detection is much better with a key, and a FREE key is enough:",
+                 "",
+                 "  1. Sign in (or sign up) on https://www.virustotal.com",
+                 "  2. Open your profile menu > API key, and copy the key",
+                 "  3. Paste it in config.ini, next to the tool:",
+                 "",
+                 "       VIRUSTOTAL_API_KEYS=<your key>",
+                 "",
+                 "Only file hashes are sent: no file upload, no file path."]
+        width = max(map(len, lines)) + 6
+        border = "+" + "-" * width + "+"
+        box = [border, "|" + " " * width + "|"] + [f"|   {line.ljust(width - 3)}|" for line in lines]
+        box += ["|" + " " * width + "|", border]
+        print("\033[93m" + "\n".join(box) + "\033[0m\n")
+        # Explicit confirmation; without a console (redirected input, scheduled run) the scan goes on
+        if sys.stdin.isatty() and input("Continue without VirusTotal? [y/N] ").strip().lower() not in ("y", "yes"):
+            sys.exit("Scan cancelled: add a VirusTotal key to config.ini and scan again.")
     target = open_target(args.image)
     drive = (target.props.get("sysvol_drive") or "c:").upper()
     windir = target.expand_env("%windir%")
@@ -618,92 +717,125 @@ def main():
     step("open target + pool")
     # (commandline, persistence_type, user, user_sid to resolve environment variables, source)
     rows = []
+    # (commandline, source) -> declared working directory (task, .job, .lnk, WMI): base of relative paths
+    workdirs = {}
+    # (commandline, source, user) -> last write time of the registry key holding the persistence
+    reg_times = {}
 
-    # Registry
-    for ptype, path, value_name, depth, is_clsid in REG_ENTRIES:
-        for key in reg_keys(target, path):
-            user = target.registry.get_user(key)
-            username = user.name if user else ("All_Users" if ptype in ALL_USERS_TYPES else "SYSTEM")
-            sid = user.sid if user else None
-            keys = [(key, path)]
-            for level in range(depth + 1):
-                # Entry disabled by Autoruns: moved into an AutorunsDisabled subkey, read at the same level
-                keys += [(sk, rf"{p}\{sk.name}") for k, p in keys for sk in k.subkeys()
-                         if sk.name.lower() == "autorunsdisabled"]
-                if level < depth:
-                    keys = [(sk, rf"{p}\{sk.name}") for k, p in keys for sk in k.subkeys()
-                            if sk.name.lower() != "autorunsdisabled"]
-            for k, kpath in keys:
-                if value_name is None:
-                    values = [(v.name, v.value) for v in k.values()]
-                else:
-                    try:
-                        values = [(value_name, k.value(value_name).value)]
-                    except RegistryError:
-                        # COM object without a default value: the CLSID is the subkey name (e.g. BHO)
-                        values = [(value_name, "")] if is_clsid and value_name == "(Default)" else []
-                for vname, data in values:
-                    if isinstance(data, bytes):  # e.g. Winsock PackedCatalogItem: leading ANSI path
-                        data = data.split(b"\0")[0].decode("latin-1")
-                    for item in (data if isinstance(data, list) else [data]):  # REG_MULTI_SZ: one row per item
-                        if not isinstance(item, str):
-                            continue
-                        if is_clsid:
-                            # CLSID in the data, else in the value name, else in the key name;
-                            # for a default value, the key name can also be a ProgID (Office)
-                            guid = next((g.group() for s in (item, vname, k.name) if (g := GUID_RE.search(s))), None)
-                            if not guid and value_name != "(Default)":
+    # Registry, read twice: the live hives, then the config\RegBack backup hives (when not empty). An entry found
+    # only in RegBack was removed (or changed) since the backup: kept, typed "RegBack (removed)" when written.
+    for regback in (False, True):
+        if regback:
+            live, live_times, first_backup = {(r[0], r[4]) for r in rows}, dict(reg_times), len(rows)
+        for ptype, path, value_name, depth, is_clsid in REG_ENTRIES:
+            for key in reg_keys(target, path, regback):
+                user = target.registry.get_user(key)
+                username = user.name if user else ("All_Users" if ptype in ALL_USERS_TYPES else "SYSTEM")
+                sid = user.sid if user else None
+                keys = [(key, path)]
+                for level in range(depth + 1):
+                    # Entry disabled by Autoruns: moved into an AutorunsDisabled subkey, read at the same level
+                    keys += [(sk, rf"{p}\{sk.name}") for k, p in keys for sk in k.subkeys()
+                             if sk.name.lower() == "autorunsdisabled"]
+                    if level < depth:
+                        keys = [(sk, rf"{p}\{sk.name}") for k, p in keys for sk in k.subkeys()
+                                if sk.name.lower() != "autorunsdisabled"]
+                for k, kpath in keys:
+                    if value_name is None:
+                        values = [(v.name, v.value) for v in k.values()]
+                    else:
+                        try:
+                            values = [(value_name, k.value(value_name).value)]
+                        except RegistryError:
+                            # COM object without a default value: the CLSID is the subkey name (e.g. BHO)
+                            values = [(value_name, "")] if is_clsid and value_name == "(Default)" else []
+                    for vname, data in values:
+                        if isinstance(data, bytes):  # e.g. Winsock PackedCatalogItem: leading ANSI path
+                            data = data.split(b"\0")[0].decode("latin-1")
+                        for item in (data if isinstance(data, list) else [data]):  # REG_MULTI_SZ: one row per item
+                            if not isinstance(item, str):
                                 continue
-                            item = resolve_clsid(target, guid or k.name, sid)
-                        if item.strip(' "'):  # empty value, even quoted (""): no persistence
-                            rows.append((item, ptype, username, sid, rf"{kpath}\{vname}"))
+                            if is_clsid:
+                                # CLSID in the data, else in the value name, else in the key name;
+                                # for a default value, the key name can also be a ProgID (Office)
+                                guid = next((g.group() for s in (item, vname, k.name) if (g := GUID_RE.search(s))), None)
+                                if not guid and value_name != "(Default)":
+                                    continue
+                                item = resolve_clsid(target, guid or k.name, sid)
+                            if item.strip(' "'):  # empty value, even quoted (""): no persistence
+                                rows.append((item, ptype, username, sid, rf"{kpath}\{vname}"))
+                                reg_times[item, rf"{kpath}\{vname}", username] = k.ts
 
-    # GPO scripts (Startup, Shutdown, Logon, Logoff): <phase>\<GPO>\<n> with Script + Parameters
-    for hive in ("HKLM", "HKCU"):
-        for base in GPO_SCRIPTS:
-            for phase in ("Startup", "Shutdown", "Logon", "Logoff"):
-                for key in reg_keys(target, rf"{hive}\{base}\{phase}"):
+        # GPO scripts (Startup, Shutdown, Logon, Logoff): <phase>\<GPO>\<n> with Script + Parameters
+        for hive in ("HKLM", "HKCU"):
+            for base in GPO_SCRIPTS:
+                for phase in ("Startup", "Shutdown", "Logon", "Logoff"):
+                    for key in reg_keys(target, rf"{hive}\{base}\{phase}", regback):
+                        user = target.registry.get_user(key)
+                        for gpo in key.subkeys():
+                            for script in gpo.subkeys():
+                                values = {v.name.lower(): v.value for v in script.values()}
+                                command = f"{values.get('script', '')} {values.get('parameters', '')}".strip()
+                                if command:
+                                    rows.append((command, f"Logon ({hive})", user.name if user else "All_Users",
+                                                 user.sid if user else None, rf"{hive}\{base}\{phase}\{gpo.name}\{script.name}"))
+                                    reg_times[rows[-1][0], rows[-1][4], rows[-1][2]] = script.ts
+
+        # Network Providers: ProviderOrder lists services, each with its NetworkProvider\ProviderPath DLL.
+        # Without ProviderPath nothing is loaded (e.g. kernel-mode providers: the driver is listed in Drivers).
+        order = reg_value(target, r"HKLM\SYSTEM\CurrentControlSet\Control\NetworkProvider\Order", "ProviderOrder")
+        for name in filter(None, (n.strip() for n in order.split(","))):
+            provider_key = rf"HKLM\SYSTEM\CurrentControlSet\Services\{name}\NetworkProvider"
+            provider_path = reg_value(target, provider_key, "ProviderPath")
+            if provider_path:
+                rows.append((provider_path, "Network Providers", "SYSTEM", None, provider_key + r"\ProviderPath"))
+                reg_times[provider_path, provider_key + r"\ProviderPath", "SYSTEM"] = target.registry.key(provider_key).ts
+
+        # PATHEXT different from the default (system value, or user value which replaces it): an extension placed
+        # first runs instead of the expected exe when a name is called without extension. Judged in the rows loop.
+        for env_key in (SESSION_MANAGER + r"\Environment", r"HKCU\Environment"):
+            for key in reg_keys(target, env_key, regback):
+                try:
+                    value = key.value("PATHEXT").value
+                except RegistryError:
+                    continue
+                if isinstance(value, str) and value.strip().upper() != DEFAULT_PATHEXT:
                     user = target.registry.get_user(key)
-                    for gpo in key.subkeys():
-                        for script in gpo.subkeys():
-                            values = {v.name.lower(): v.value for v in script.values()}
-                            command = f"{values.get('script', '')} {values.get('parameters', '')}".strip()
-                            if command:
-                                rows.append((command, f"Logon ({hive})", user.name if user else "All_Users",
-                                             user.sid if user else None, rf"{hive}\{base}\{phase}\{gpo.name}\{script.name}"))
+                    rows.append((value, "Environment", user.name if user else "All_Users", user.sid if user else None,
+                                 env_key + r"\PATHEXT"))
+                    reg_times[rows[-1][0], rows[-1][4], rows[-1][2]] = key.ts
 
-    # Network Providers: ProviderOrder lists services, each with its NetworkProvider\ProviderPath DLL
-    order = reg_value(target, r"HKLM\SYSTEM\CurrentControlSet\Control\NetworkProvider\Order", "ProviderOrder")
-    for name in filter(None, (n.strip() for n in order.split(","))):
-        provider_key = rf"HKLM\SYSTEM\CurrentControlSet\Services\{name}\NetworkProvider"
-        rows.append((reg_value(target, provider_key, "ProviderPath") or name, "Network Providers", "SYSTEM", None,
-                     provider_key + r"\ProviderPath"))
-
-    # Services and drivers (disabled ones included)
-    for services in reg_keys(target, r"HKLM\SYSTEM\CurrentControlSet\Services"):
-        for svc in services.subkeys():
-            try:
-                image_path = svc.value("ImagePath").value
-            except RegistryError:
-                continue
-            try:
-                account = svc.value("ObjectName").value
-            except RegistryError:
-                account = "SYSTEM"
-            try:
-                # Type 1 = kernel driver, 2 = file system, 4 = adapter, 8 = recognizer
-                ptype = "Drivers" if svc.value("Type").value in (1, 2, 4, 8) else "Services"
-            except RegistryError:
-                ptype = "Services"
-            if ptype == "Drivers":
-                account = "SYSTEM"  # kernel; a driver's ObjectName is the driver object name, not an account
-            svc_path = rf"HKLM\SYSTEM\CurrentControlSet\Services\{svc.name}"
-            rows.append((image_path, ptype, account, None, svc_path + r"\ImagePath"))
-            try:
-                service_dll = svc.subkey("Parameters").value("ServiceDll").value
-                rows.append((service_dll, ptype, account, None, svc_path + r"\Parameters\ServiceDll"))
-            except RegistryError:
-                pass
+        # Services and drivers (disabled ones included)
+        for services in reg_keys(target, r"HKLM\SYSTEM\CurrentControlSet\Services", regback):
+            for svc in services.subkeys():
+                try:
+                    image_path = svc.value("ImagePath").value
+                except RegistryError:
+                    continue
+                try:
+                    account = svc.value("ObjectName").value
+                except RegistryError:
+                    account = "SYSTEM"
+                try:
+                    # Type 1 = kernel driver, 2 = file system, 4 = adapter, 8 = recognizer
+                    ptype = "Drivers" if svc.value("Type").value in (1, 2, 4, 8) else "Services"
+                except RegistryError:
+                    ptype = "Services"
+                if ptype == "Drivers":
+                    account = "SYSTEM"  # kernel; a driver's ObjectName is the driver object name, not an account
+                svc_path = rf"HKLM\SYSTEM\CurrentControlSet\Services\{svc.name}"
+                rows.append((image_path, ptype, account, None, svc_path + r"\ImagePath"))
+                reg_times[image_path, svc_path + r"\ImagePath", account] = svc.ts
+                try:
+                    parameters = svc.subkey("Parameters")
+                    service_dll = parameters.value("ServiceDll").value
+                    rows.append((service_dll, ptype, account, None, svc_path + r"\Parameters\ServiceDll"))
+                    reg_times[service_dll, svc_path + r"\Parameters\ServiceDll", account] = parameters.ts
+                except RegistryError:
+                    pass
+    regback_removed = {(r[0], r[4]) for r in rows[first_backup:]} - live
+    rows = rows[:first_backup] + [r for r in rows[first_backup:] if (r[0], r[4]) in regback_removed]
+    reg_times.update(live_times)  # a key in both: the live hive's last write time
 
     # Scheduled tasks
     tasks_dir = target.fs.path("sysvol/Windows/System32/Tasks")
@@ -721,20 +853,22 @@ def main():
                 command = ex.findtext("t:Command", default="", namespaces=TASK_NS).strip()
                 arguments = ex.findtext("t:Arguments", default="", namespaces=TASK_NS).strip()
                 rows.append((f"{command} {arguments}".strip(), "Scheduled Tasks", account, None, str(task_file)))
+                workdirs[rows[-1][0], rows[-1][4]] = ex.findtext("t:WorkingDirectory", default="", namespaces=TASK_NS).strip()
 
     # Legacy .job tasks: after the fixed header (0x44) and the instance count (2 bytes),
-    # each string = length in characters (2 bytes) + UTF-16; the first 2 = program and arguments
+    # each string = length in characters (2 bytes) + UTF-16; the first 3 = program, arguments, working directory
     jobs_dir = target.fs.path("sysvol/Windows/Tasks")
     if jobs_dir.exists():
         for job_file in jobs_dir.glob("*.job"):
             data, pos, fields = job_file.read_bytes(), 0x46, []
-            for _ in range(2):
+            for _ in range(3):
                 length = int.from_bytes(data[pos:pos + 2], "little")
                 fields.append(data[pos + 2:pos + 2 + length * 2].decode("utf-16-le", "ignore").rstrip("\0"))
                 pos += 2 + length * 2
-            command = " ".join(fields).strip()
+            command = " ".join(fields[:2]).strip()
             if command:
                 rows.append((command, "Scheduled Tasks", "", None, str(job_file)))
+                workdirs[command, str(job_file)] = fields[2].strip()
 
     # Startup folders (common = Logon (HKLM), user = Logon (HKCU)) and Sidebar Gadgets
     startup_dirs = [(target.fs.path("sysvol/ProgramData").joinpath(STARTUP_SUFFIX), "Logon (HKLM)", "All_Users", None)]
@@ -757,6 +891,7 @@ def main():
         for lnk in target.lnk(path=str(folder)):
             rows.append((f"{lnk.lnk_full_path or ''} {lnk.lnk_arguments or ''}".strip(), ptype, username, sid,
                          str(lnk.lnk_path)))
+            workdirs[rows[-1][0], rows[-1][4]] = str(lnk.lnk_workdir or "")
         # target.lnk also walks subfolders (including AutorunsDisabled), iterdir does not
         for d in (folder, folder.joinpath("AutorunsDisabled")):
             for f in d.iterdir() if d.exists() else []:
@@ -791,6 +926,7 @@ def main():
                 command = f'"{executable}" {command}'.strip()
             if command:
                 rows.append((command, "WMI", "SYSTEM", None, source + r"\CommandLineTemplate"))
+                workdirs[command, source + r"\CommandLineTemplate"] = wmi_value(consumer, "WorkingDirectory")
             # ActiveScriptEventConsumer: script file and/or inline script
             script_file = wmi_value(consumer, "ScriptFileName")
             if script_file:
@@ -824,22 +960,35 @@ def main():
                             re.split(r"[:=]", s)[0] for s in LOLBAS_SWITCH_RE.findall(cmd["Command"].lower()))
     else:
         print("LOLBAS: no lolbas.json next to the script, LOLBAS rule skipped")
-    entries = []  # (paths, commandline, persistence_type, user, source, reason)
+    entries = []  # (paths, commandline, persistence_type, user, source, reasons, squirrel)
     lolbin_args = {}  # file argument of a LOLBin -> LOLBin name
     sid_names ={str(u.sid).lower(): u.name for u in target.users() if u.sid}
     for commandline, ptype, username, sid, source in rows:
         if commandline.strip().lower() in IGNORED_COMMANDLINES:
             continue
+        workdir = workdirs.get((commandline, source), "")
+        reg_time = reg_times.get((commandline, source, username))
+        reg_time = reg_time.strftime("%Y-%m-%d %H:%M:%S") if reg_time else ""
         # Source file read through dissect ("sysvol/Windows/..." or "C:/Users/..."): real Windows path
         if re.match(r"(?:sysvol|[a-z]:)/", source, re.IGNORECASE):
             source = re.sub(r"^sysvol", drive, source, flags=re.IGNORECASE).replace("/", "\\")
         # Normalised account (alias), else SID of an image account translated to its name, else as is
         username = str(username or "").strip()
         username = ACCOUNT_ALIASES.get(username.lower()) or sid_names.get(username.lower(), username)
+        squirrel = None  # (LOLBAS reason, Squirrel targets): reason kept at CSV time unless all targets are clean
         if ptype == "WMI" and source.endswith(r"\ScriptText"):
             # Inline script run by the WMI host scrcons.exe: the payload does not exist on disk
             paths = [windir + r"\System32\wbem\scrcons.exe"]
             reasons = ["Inline WMI script"]
+        elif ptype == "Environment" and source.endswith(r"\PATHEXT"):
+            # Not a command: only the default extensions kept first, in order (e.g. Python adds .PY;.PYW at the end)
+            paths = [""]
+            default = DEFAULT_PATHEXT.split(";")
+            exts = [e.strip().upper() for e in commandline.split(";") if e.strip()]
+            if exts[:len(default)] == default:
+                reasons = [f"Modified PATHEXT (appended: {';'.join(exts[len(default):])})"]
+            else:
+                reasons = ["Modified PATHEXT (order changed)"]
         else:
             # Like Windows: environment variables are replaced in the whole command before reading it
             env = envs[sid]
@@ -852,10 +1001,51 @@ def main():
             wow = "wow6432node" in source.lower()
             dirs = [windir + r"\System32", windir + r"\System", windir] + \
                    [d for d in env.get("%path%", "").split(";") if d.strip()]
+            # Working directory: the declared one (task, .job, .lnk, WMI), else the one Windows gives
+            # (System32 for tasks, WMI, Run keys...). Kernel and SCM paths are relative to the Windows folder.
+            cwd = expand_vars(workdir, env).replace("/", "\\").strip('"')
+            declared = bool(cwd)  # working directory known (declared or set by cd), not a Windows default
+            if cwd:
+                dirs = [cwd] + dirs  # bare name: the working directory is searched before System32
+            elif ptype not in ("Drivers", "Boot Execute", "Services"):
+                cwd = windir + r"\System32"
             if wow:
                 dirs = [re.sub(r"\\System32(?=\\|$)", r"\\SysWOW64", d, flags=re.IGNORECASE) for d in dirs]
-            # One row per path found in the command (binary + arguments), without duplicates
-            paths = [resolve_file_path(target, p, env, windir, drive, dirs, wow) for p in extract_paths(expanded)]
+            # Name without extension: PATHEXT order (cmd, start, ShellExecute), then .dll (LoadLibrary).
+            # A service is started by CreateProcess, which only adds .exe.
+            exts = [".exe"] if ptype == "Services" else \
+                [e.strip().lower() for e in env.get("%pathext%", DEFAULT_PATHEXT).split(";") if e.strip()] + [".dll"]
+            # One row per path found in the command (binary + arguments), without duplicates.
+            # Chained parts (a & b, a && b, a || b, a | b) run from the current folder, which a cd / chdir / pushd
+            # changes for the next parts, as in cmd (e.g. cmd /c cd C:\x & start malware.exe).
+            # cmd /c "a & b": like cmd, the outer quotes are removed, so that the chained parts are seen
+            # (only when this reveals a chaining, to leave other quoted commands as they are)
+            unquoted = re.sub(r'^(.*?\bcmd(?:\.exe)?"?\s+/[ck]\s+)"(.*)"\s*$', r"\1\2", expanded, flags=re.IGNORECASE)
+            parts = re.findall(r'(?:"[^"]*"|\^.|[^"^&|])+', unquoted)
+            if len(parts) < 2:
+                parts = re.findall(r'(?:"[^"]*"|\^.|[^"^&|])+', expanded)
+            paths = []
+            for i, part in enumerate(parts):
+                cd = re.search(r"(?:^|\s)(?:cd|chdir|pushd)(?:\s+/d)?\s+(\S.*)", part, re.IGNORECASE)
+                text = part[:cd.start()] if cd else part
+                # Only the first part starts with the launched binary; in the next ones, the command name
+                # (start, echo, an exe...) is kept only if it looks like a file, like any argument
+                found = extract_paths(text) if i == 0 else extract_paths("_ " + text)[1:]
+                found = [resolve_file_path(target, p, env, windir, drive, dirs, wow, exts, cwd) for p in found]
+                # Bare name found nowhere: shown in the known working directory, where it would be run from
+                paths += [cwd + "\\" + p if declared and "\\" not in p else p for p in found]
+                # Argument without "\" nor extension (loader.exe payload): a file only if it exists in the working
+                # directory, otherwise every word (start, silent...) would give a missing file
+                folder = cwd or windir + r"\System32"
+                words = [m.group(0).strip('"') for m in TOKEN_RE.finditer(text)][0 if i else 1:]
+                paths += [folder + "\\" + w for w in words if "\\" not in w and not FILE_RE.search(w)
+                          and not w.startswith(("-", "/")) and w.lower() in list_dir(target, folder.lower())]
+                if cd:
+                    folder = cd.group(1).strip().strip('"')
+                    if folder[1:2] != ":":
+                        folder = (cwd or windir + r"\System32") + "\\" + folder
+                    cwd, declared = os.path.normpath(folder), True
+                    dirs = [cwd] + dirs
             # An argument that is an existing folder (e.g. %windir%) is not a loaded file
             paths = paths[:1] + [p for p in paths[1:] if not target.fs.path(p).is_dir()]
             paths = list(dict.fromkeys(paths or [""]))
@@ -888,29 +1078,73 @@ def main():
             used = lolbas.get(binary, set()) & {re.split(r"[:=]", t.lower())[0] for t in args_tokens}
             if used:
                 reasons.append(f"LOLBAS technique ({binary} {' '.join(sorted(used))})")
-        reason = "" if commandline.strip().lower() in SUSPICIOUS_WHITELIST else " | ".join(reasons)
+            # Squirrel (Update.exe --processStart Discord.exe): runs the name from the app-<version> folders
+            # next to Update.exe. Every version is checked like any file, and the LOLBAS reason is decided at
+            # CSV time from them. A name with a path, or another abuse switch, stays suspicious as is.
+            if binary == "update" and used == {"--processstart"}:
+                i = next(i for i, t in enumerate(args_tokens) if t.lower().startswith("--processstart"))
+                name = re.split(r"[:=]", args_tokens[i], maxsplit=1)[1] if re.search(r"[:=]", args_tokens[i]) \
+                    else (args_tokens[i + 1:] or [""])[0]
+                if name and not re.search(r"[\\/]|\.\.", name):
+                    folder = paths[0].rpartition("\\")[0]
+                    try:
+                        apps = [f.name for f in target.fs.path(folder).iterdir() if f.name.lower().startswith("app-")]
+                    except Exception:
+                        apps = []
+                    targets = [f"{folder}\\{a}\\{name}" for a in apps
+                               if name.lower() in list_dir(target, f"{folder}\\{a}".lower())] or [f"{folder}\\{name}"]
+                    # The bare name searched in the PATH is not what Squirrel runs
+                    paths = [p for p in paths if p.rpartition("\\")[2].lower() != name.lower()] + targets
+                    squirrel = (reasons.pop(), targets)
+        if commandline.strip().lower() in SUSPICIOUS_WHITELIST:
+            reasons, squirrel = [], None
         # Entry disabled by Autoruns (AutorunsDisabled key or folder): own type, the origin stays in source
         if "\\autorunsdisabled\\" in source.lower():
             ptype = "AutorunsDisabled"
-        entries.append((paths, commandline, ptype, username, source, reason))
+        # Only in the RegBack backup hives: removed (or changed) since the backup, e.g. cleaned by an attacker
+        if (commandline, source) in regback_removed:
+            ptype = "RegBack (removed)"
+        entries.append((paths, commandline, ptype, username, source, reasons, squirrel, reg_time))
     step("persistence collection")
 
-    # Loaded Dlls: Windows looks for a DLL in the exe's folder first (DLL sideloading).
-    # Each DLL in the folder of a persistent .exe is listed once, then checked like the other files.
+    # Folders of the persistent .exe files, plus System32 / SysWOW64 (always checked):
+    # - Loaded Dlls: Windows looks for a DLL in the exe's folder first (DLL sideloading);
+    # - Executables (other): any other PE (MZ header, whatever the extension: malware.pdf) can be started by
+    #   the persistent program (child process, updater...). The .exe of System32 / SysWOW64 are left to the
+    #   system binaries sweep (catalog check).
+    # Each file is listed once, then checked like the other files.
     dll_dirs = {}  # folder (lowercase) -> (folder, user of the first persistence launching an exe there)
-    for paths, _, _, username, _, _ in entries:
+    for paths, _, _, username, _, _, _, _ in entries:
         for p in paths:
             if p.lower().endswith(".exe"):
                 folder = p.rpartition("\\")[0]
                 dll_dirs.setdefault(folder.lower(), (folder, username))
-    for folder, username in dll_dirs.values():
+    system_dirs = {f"{windir}\\{d}".lower(): f"{windir}\\{d}" for d in ("System32", "SysWOW64")}
+    for key, folder in system_dirs.items():
+        dll_dirs.setdefault(key, (folder, "SYSTEM"))
+    listed = {p.lower() for entry in entries for p in entry[0]}
+    for key, (folder, username) in dll_dirs.items():
         try:
-            names = sorted(f.name for f in target.fs.path(folder).iterdir() if f.name.lower().endswith(".dll"))
+            files = sorted(target.fs.path(folder).iterdir(), key=lambda f: f.name)
         except Exception:
             continue
-        for name in names:
-            entries.append(([folder + "\\" + name], "", "Loaded Dlls", username, folder, ""))
-    step("Loaded Dlls listing")
+        for f in files:
+            path, ext = folder + "\\" + f.name, os.path.splitext(f.name)[1].lower()
+            if ext == ".dll":
+                entries.append(([path], "", "Loaded Dlls", username, folder, [], None, ""))
+                continue
+            if path.lower() in listed or (ext == ".exe" and key in system_dirs):
+                continue
+            try:
+                with f.open() as fh:
+                    if fh.read(2) != b"MZ":
+                        continue
+            except Exception:
+                continue  # folder, unreadable file
+            # PE with an extension Windows never gives to an executable (e.g. .pdf, .tmp): disguised
+            reasons = [] if ext in PE_EXTENSIONS else [f"Executable with non-executable extension ({ext or 'none'})"]
+            entries.append(([path], "", "Executables (other)", username, folder, reasons, None, ""))
+    step("Loaded Dlls / other executables listing")
 
     # Catalogs: hash -> catalog containing it, and hash -> expected names (Hint)
     catalogs, names_of = {}, {}
@@ -937,41 +1171,40 @@ def main():
         path, hashes = result[0], result[1]
         swept[path.lower()] = result
         if hashes and replaced(path, hashes):
-            entries.append(([path], "", "Replaced System Binary", "", path.rpartition("\\")[0], ""))
+            entries.append(([path], "", "Replaced System Binary", "", path.rpartition("\\")[0], [], None, ""))
         elif hashes and not any(d in catalogs for d in hashes.values()):
             # Not in any catalog (e.g. utilman.exe replaced by malware): embedded signature and VirusTotal
-            entries.append(([path], "", "Uncataloged System Binary", "", path.rpartition("\\")[0], ""))
+            entries.append(([path], "", "Uncataloged System Binary", "", path.rpartition("\\")[0], [], None, ""))
     step("system binaries sweep")
 
     # VirusTotal: lookup by SHA256 (no file uploaded), only for unsigned files or files with an invalid
     # signature. Keys are used in rotation; on a rate limit (429): wait 16 s, then next key.
     # All keys limited twice in a row: quota exhausted, "API Limit" for the remaining files.
-    # Local cache (vt_cache.json, SHA256 -> score): a known hash is never asked again.
-    config = {}
-    config_path = os.path.join(BASE_DIR, "config.ini")
-    if os.path.exists(config_path):
-        with open(config_path, encoding="utf-8") as fh:
-            config = {k.strip(): v.strip() for k, v in (line.split("=", 1) for line in fh if "=" in line)}
-    keys = [k.strip() for k in config.get("VIRUSTOTAL_API_KEYS", "").split(",") if k.strip()]
+    # Local cache (vt_cache.json, SHA256 -> [score, first seen timestamp]): a known hash is never asked again.
+    # Old cache entries hold the score only: a 0 score is asked again to get its first-seen date.
     cache_path = os.path.join(BASE_DIR, "vt_cache.json")
     cache = {}
     if os.path.exists(cache_path):
         with open(cache_path, encoding="utf-8") as fh:
             cache = json.load(fh)
-    if not keys:
-        print("VirusTotal: no VIRUSTOTAL_API_KEYS in config.ini, cache only")
-    key_cycle = itertools.cycle(keys)
-    limits = dict.fromkeys(keys, 0)  # consecutive API limits received per key
+    key_cycle = itertools.cycle(vt_keys)
+    limits = dict.fromkeys(vt_keys, 0)  # consecutive API limits received per key
     vt_scores = {}
+    first_seen = {}  # SHA256 -> first submission to VirusTotal (Unix timestamp)
 
     def vt_check(sha256, path):
-        if sha256 in cache:
-            vt_scores[sha256] = cache[sha256]
-            print(f"[VT] {cache[sha256]:>9}  {path} (cache)")
+        cached = cache.get(sha256)
+        if isinstance(cached, str) and not (cached.startswith("0/") and vt_keys):
+            cached = [cached, None]
+        # First seen less than a month ago: engines may not have caught up yet, the score is asked again
+        if isinstance(cached, list) and not (vt_keys and cached[1] and time.time() - cached[1] < 30 * 86400):
+            vt_scores[sha256], first_seen[sha256] = cached
+            print(f"[VT] {cached[0]:>9}  {path} (cache)")
             return
-        if not keys:
+        if not vt_keys:
             return
         score = None
+        submitted = None
         network_errors = 0
         while score is None and not all(n >= 2 for n in limits.values()):
             key = next(key_cycle)
@@ -979,7 +1212,9 @@ def main():
                                              headers={"x-apikey": key})
             try:
                 with urllib.request.urlopen(request, timeout=30) as response:
-                    stats = json.load(response)["data"]["attributes"]["last_analysis_stats"]
+                    attributes = json.load(response)["data"]["attributes"]
+                stats = attributes["last_analysis_stats"]
+                submitted = attributes.get("first_submission_date")
                 score = f"{stats['malicious']}/" \
                         f"{stats['malicious'] + stats['suspicious'] + stats['undetected'] + stats['harmless']}"
             except urllib.error.HTTPError as e:
@@ -1007,11 +1242,14 @@ def main():
                 print("[VT] API limit reached, waiting 16 s")
                 time.sleep(16)
         score = score or "API Limit"
-        vt_scores[sha256] = score
+        # Recheck failed (quota, network): the cached answer stays valid
+        if isinstance(cached, list) and not (score == "Unknown" or "/" in score):
+            score, submitted = cached
+        vt_scores[sha256], first_seen[sha256] = score, submitted
         print(f"[VT] {score:>9}  {path}")
         # Only real answers are cached (not errors nor API Limit)
         if score == "Unknown" or "/" in score:
-            cache[sha256] = score
+            cache[sha256] = [score, submitted]
             with open(cache_path, "w", encoding="utf-8") as fh:
                 json.dump(cache, fh)
 
@@ -1024,6 +1262,7 @@ def main():
     sha256_of = {}
     group_of = {}  # Magika group of each file
     times_of = {}  # file -> [creation, modification, MFT change] (UTC)
+    company_of = {}  # file -> CompanyName (VERSIONINFO)
     paths_of = {}   # authoritative catalog or file -> covered files
     hashes_of = {}  # file covered by a catalog -> its hashes (embedded check if the catalog is Invalid)
     pending = set()  # authoritative catalogs or files whose signature check is running
@@ -1032,13 +1271,14 @@ def main():
 
     # A single VirusTotal thread (sequential requests: key rotation, limits), fed as soon as a signature
     # is known, while the processes hash and check the next files.
-    # Only executable or code files (per Magika) are looked up: no logs, configs, blobs...
+    # Only executable, code or archive files (per Magika) are looked up: no logs, configs, blobs...
+    # Archives include MSI (custom actions) and zip / cab / jar, whose content VirusTotal unpacks.
     executor = concurrent.futures.ThreadPoolExecutor(max_workers=1)
     vt_jobs = {}  # SHA256 -> submitted VirusTotal request
 
     def submit_vt(path):
         sha256 = sha256_of[path]
-        if sha256 and group_of[path] in ("executable", "code") and sha256 not in vt_jobs:
+        if sha256 and group_of[path] in ("executable", "code", "archive") and sha256 not in vt_jobs:
             vt_jobs[sha256] = executor.submit(vt_check, sha256, path)
 
     def set_signature(path, result):
@@ -1079,9 +1319,10 @@ def main():
     hashed = itertools.chain(
         ((p, *swept[p.lower()][1:]) for p in unique_paths if p.lower() in swept),
         pool.imap_unordered(file_hashes, [p for p in unique_paths if p.lower() not in swept], chunksize=8))
-    for path, hashes, sha256, group, times, status in hashed:
+    for path, hashes, sha256, group, times, company, status in hashed:
         sha256_of[path] = sha256
         times_of[path] = times
+        company_of[path] = company
         group_of[path] = group
         if status:
             signatures[path] = status
@@ -1105,15 +1346,16 @@ def main():
     pool.close()
     step("signatures")
 
-    # Isolated publisher: a single distinct SHA256 among the scanned files. Signed malware (stolen or bought
-    # certificate) often has a single version of its binary (possibly copied), a legitimate publisher has several.
+    # Isolated publisher: at most 3 distinct SHA256 among the scanned files. Signed malware (stolen or bought
+    # certificate) or hacktools (NirSoft...) have few binaries, sometimes dropped under several names;
+    # a legitimate installed product has many.
     # The rule is only known once all files are seen: these requests come last.
     publisher_hashes = {}
     for path, (status, publisher) in signatures.items():
         if status == "Signed (Valid)" and sha256_of.get(path):
             publisher_hashes.setdefault(publisher, set()).add(sha256_of[path])
     for path, (status, publisher) in signatures.items():
-        if status == "Signed (Valid)" and sha256_of.get(path) and len(publisher_hashes[publisher]) == 1:
+        if status == "Signed (Valid)" and sha256_of.get(path) and len(publisher_hashes[publisher]) <= 3:
             submit_vt(path)
     executor.shutdown(wait=True)
     for job in vt_jobs.values():
@@ -1122,25 +1364,47 @@ def main():
     step("wait VirusTotal")
 
     # Results folder: name of the scanned machine + scan date/time
-    output_dir = os.path.join(args.output, f"{target.hostname or 'UNKNOWN'}_{datetime.now():%Y%m%d_%H%M%S}")
+    hostname = target.hostname or "UNKNOWN"
+    output_dir = os.path.join(args.output, f"{hostname}_{datetime.now():%Y%m%d_%H%M%S}")
     os.makedirs(output_dir)
-    with open(os.path.join(output_dir, "persistences.csv"), "w", newline="", encoding="utf-8") as fh, \
-            open(os.path.join(output_dir, "Suspicious_Detection.csv"), "w", newline="", encoding="utf-8") as sfh:
+    with io.StringIO(newline="") as fh:
         writer = csv.writer(fh)
-        header = ["Created_UTC", "Modified_UTC", "MFT_Changed_UTC", "file_path", "SHA256", "signature", "publisher", "VT_Score", "commandline", "persistence_type",
-                  "user", "source"]
+        # Columns starting with "_" are details, meant to be hidden in a CSV reader
+        header = ["_Created_UTC", "_Modified_UTC", "_MFT_Changed_UTC", "_Registry_Modified_UTC", "User",
+                  "Persistence_Type", "_Source", "File_Name", "_File_Path", "Commandline", "_SHA256", "Signature",
+                  "_Publisher", "Company", "VT_Score", "Detection"]
         writer.writerow(header)
-        swriter = csv.writer(sfh)
-        swriter.writerow(header + ["reason"])
-        for paths, commandline, ptype, username, source, reason in entries:
+        results = []  # (level rank, -detections, row)
+
+        def clean(path):
+            # Valid signature, or 0 on VirusTotal and not first seen there less than a month ago
+            sha = sha256_of.get(path, "")
+            seen = first_seen.get(sha)
+            return signatures[path][0] == "Signed (Valid)" or \
+                vt_scores.get(sha, "").startswith("0/") and not (seen and time.time() - seen < 30 * 86400)
+
+        for paths, commandline, ptype, username, source, line_reasons, squirrel, reg_time in entries:
+            line_reasons = list(line_reasons)
+            # Squirrel --processStart: suspicious unless every target is missing (nothing to run) or clean
+            if squirrel:
+                lolbas_reason, targets = squirrel
+                if not all(signatures[t][0] == "File not found" or clean(t) for t in targets):
+                    line_reasons.append(lolbas_reason)
             for file_path in paths:
                 signature, publisher = signatures[file_path]
                 sha256 = sha256_of.get(file_path, "")
-                vt_score = vt_scores.get(sha256) or ("Trusted" if signature == "Signed (Valid)" else "")
-                row = times_of[file_path] + [file_path, sha256, signature, publisher, vt_score, commandline, ptype, username, source]
-                writer.writerow(row)
-                # Overview of suspicious items: suspicious commandline, file unknown to VirusTotal or detected (score > 0)
-                reasons = [reason] if reason else []
+                vt_score = vt_scores.get(sha256, "")
+                # Suspicious items: suspicious commandline, file unknown to VirusTotal or detected (score > 0)
+                reasons = list(line_reasons)
+                # Data file passed as an argument (not the launched binary, nor a LOLBin argument): it is only read
+                # by its program. Text (or empty) is readable; any other format (opaque, archive...) is not inspected.
+                group = group_of.get(file_path)
+                data_arg = None
+                if file_path in paths[1:] and file_path not in lolbin_args and signature != "File not found" \
+                        and group and group not in ("executable", "code"):
+                    data_arg = "Empty" if group == "inode" else group.capitalize()
+                    if data_arg not in ("Text", "Empty"):
+                        reasons.append(f"Data file argument ({data_arg})")
                 if file_path in replaced_of:
                     reasons.append(replaced_of[file_path])
                 if ptype == "Uncataloged System Binary" and signature != "Signed (Valid)":
@@ -1155,12 +1419,75 @@ def main():
                 elif signature == "Unsigned" and group_of.get(file_path) in ("executable", "code") \
                         and not PROGRAM_FILES_RE.match(file_path) and not (vt_score == "Unknown" or "/" in vt_score):
                     reasons.append("Unsigned outside Program Files (no VT result)")
+                detections = int(vt_score.split("/")[0]) if "/" in vt_score else 0
                 if vt_score == "Unknown":
                     reasons.append("Unknown to VirusTotal")
-                elif "/" in vt_score and not vt_score.startswith("0/"):
+                elif detections:
                     reasons.append(f"Detected by VirusTotal ({vt_score})")
+                # Clean but new on VirusTotal (first seen less than a month ago): engines may not detect it yet
+                submitted = first_seen.get(sha256)
+                if vt_score.startswith("0/") and submitted and time.time() - submitted < 30 * 86400:
+                    reasons.append(f"Recently first seen on VirusTotal ({datetime.fromtimestamp(submitted):%Y-%m-%d})")
+                # Level: the highest one among the reasons
+                if detections > 10 or any(r.startswith(HIGH_REASONS) for r in reasons):
+                    level = "High"
+                elif detections < 5 and all(r.startswith(("Detected by VirusTotal", "Recently first seen",
+                                                          "Data file argument", "Modified PATHEXT (appended"))
+                                            for r in reasons):
+                    level = "Low"
+                else:
+                    level = "Medium"
+                # Nothing suspicious: why the file can be trusted (valid signature, 0 detection on VirusTotal)
+                trusted = (["Valid signature"] if signature == "Signed (Valid)" else []) + \
+                          ([f"Clean on VirusTotal ({vt_score})"] if vt_score.startswith("0/") else [])
+                # Readable data file of a clean program: trusted like its program
+                if data_arg in ("Text", "Empty") and clean(paths[0]):
+                    trusted.insert(0, f"Data file argument ({data_arg})")
                 if reasons:
-                    swriter.writerow(row + [" | ".join(reasons)])
+                    reason = f"Suspicious ({level}) : {' | '.join(reasons)}"
+                elif signature == "File not found":
+                    reason = "File Not Found"
+                else:
+                    reason = f"Trusted : {' | '.join(trusted)}" if trusted else ""
+                # A missing file has no signature: the Detection column says it
+                if signature == "File not found":
+                    signature = ""
+                row = times_of[file_path] + [reg_time, username, ptype, source, "\\".join(file_path.split("\\")[-2:]), file_path,
+                                             commandline, sha256, signature, publisher,
+                                             company_of[file_path] or (publisher if signature == "Signed (Valid)" else ""),
+                                             vt_score, reason]
+                if reasons:
+                    rank = ("High", "Medium", "Low").index(level)
+                else:
+                    rank = 3 if reason == "File Not Found" else 5 if reason.startswith("Trusted") else 4
+                results.append((rank, -detections, row))
+        # Sorted: High, Medium, Low, File Not Found, the rest, Trusted last;
+        # within a level, most VirusTotal detections first
+        results.sort(key=lambda r: r[:2])
+        writer.writerows(row for _, _, row in results)
+        csv_text = fh.getvalue()
+    csv_name = f"{hostname}_Persistences.csv"
+    reports = {csv_name: csv_text}
+
+    # Standalone HTML report: LReader.html (next to the script) with the CSV embedded in its data marker
+    reader_path = os.path.join(BASE_DIR, "LReader.html")
+    if os.path.isfile(reader_path):
+        data = json.dumps([{"name": csv_name, "content": csv_text}]).replace("</", "<\\/")
+        with open(reader_path, encoding="utf-8") as fh:
+            reports[f"LReport_{hostname}_Persistences.html"] = fh.read().replace("/*LREADER_DATA*/[]", data, 1)
+    else:
+        print("LReader: no LReader.html next to the script, HTML report skipped")
+
+    # An antivirus (e.g. Defender) may quarantine a report as soon as it is written, because it quotes a
+    # malware commandline: the file is reopened to detect it (error 22, ERROR_VIRUS_INFECTED)
+    for name, text in reports.items():
+        try:
+            with open(os.path.join(output_dir, name), "w", newline="", encoding="utf-8") as fh:
+                fh.write(text)
+            open(os.path.join(output_dir, name), "rb").close()
+        except OSError:
+            print(f"\033[93mWARNING: {name} removed by the antivirus (it quotes a malware commandline): "
+                  f"add an exclusion for {args.output} and scan again\033[0m")
     step("write CSV")
 
     print(f"{len(rows)} persistences written to {output_dir}")

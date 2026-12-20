@@ -1,0 +1,979 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <title>LReader - CSV</title>
+  <style>
+    :root {
+      --bg: #ffffff;
+      --bg-alt: #f3f4f6;
+      --border: #d1d5db;
+      --text: #111827;
+      --accent: #2563eb;
+      --muted: #6b7280;
+      --row-h: 24px;
+      --status-w: 30px;
+    }
+
+    * { box-sizing: border-box; }
+
+    html, body { height: 100%; margin: 0; }
+
+    body {
+      display: flex;
+      flex-direction: column;
+      font-family: "Segoe UI", system-ui, sans-serif;
+      font-size: 13px;
+      background: var(--bg);
+      color: var(--text);
+    }
+
+    .author {
+      padding: 4px 12px;
+      font-size: 12px;
+      color: var(--text);
+      background: var(--bg-alt);
+      border-bottom: 1px solid var(--border);
+    }
+
+    .author a { color: var(--accent); }
+
+    .toolbar {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 12px;
+      align-items: center;
+      padding: 8px 12px;
+      background: var(--bg-alt);
+      border-bottom: 1px solid var(--border);
+    }
+
+    button {
+      font-size: 12px;
+      padding: 4px 12px;
+      border-radius: 4px;
+      border: 1px solid #c4c8cf;
+      background: #fff;
+      color: var(--text);
+      cursor: pointer;
+    }
+
+    button:hover { background: #e5e7eb; }
+
+    .hint { color: var(--muted); font-size: 12px; }
+
+    #status { margin-left: auto; color: var(--muted); }
+
+    .tabs {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 4px;
+      padding: 6px 12px 0;
+      background: var(--bg-alt);
+      border-bottom: 1px solid var(--border);
+    }
+
+    .tabs:empty { display: none; }
+
+    .tab {
+      border-radius: 6px 6px 0 0;
+      border-bottom: none;
+    }
+
+    .tab.active {
+      background: #fff;
+      color: var(--accent);
+      box-shadow: inset 0 -2px 0 var(--accent);
+    }
+
+    #grid {
+      flex: 1;
+      overflow: auto;
+      position: relative;
+    }
+
+    .head, .row {
+      display: grid;
+      grid-template-columns: var(--cols);
+    }
+
+    .head {
+      position: sticky;
+      top: 0;
+      z-index: 2;
+      background: #e5e7eb;
+      border-bottom: 2px solid #9ca3af;
+    }
+
+    .th {
+      position: relative;
+      padding: 6px 8px;
+      border-right: 1px solid var(--border);
+      min-width: 0;
+    }
+
+    .th-label {
+      display: block;
+      margin-bottom: 4px;
+      font-weight: 600;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      cursor: pointer;
+      user-select: none;
+    }
+
+    .filter {
+      width: 100%;
+      padding: 3px 6px;
+      border-radius: 4px;
+      border: 1px solid #c4c8cf;
+      background: #fff;
+      color: var(--text);
+      font-size: 12px;
+    }
+
+    .filter::placeholder { color: #9ca3af; }
+
+    .resizer {
+      position: absolute;
+      top: 0;
+      right: -4px;
+      width: 8px;
+      height: 100%;
+      cursor: col-resize;
+      z-index: 1;
+    }
+
+    /* content-box: the height set by the script covers the rows only, the padding adds space after the last row */
+    #body {
+      position: relative;
+      box-sizing: content-box;
+      padding-bottom: 32px;
+    }
+
+    .row {
+      position: absolute;
+      left: 0;
+      width: 100%;
+      height: var(--row-h);
+      line-height: var(--row-h);
+      border-bottom: 1px solid #e5e7eb;
+      cursor: pointer;
+    }
+
+    .row:hover { background: #eff6ff; }
+    #body.col-edge .row { cursor: col-resize; }
+
+    /* Status column: first grid track, filled by ::before. Symbols doubling the colors keep
+       the status readable for color-blind users and in black and white printing. */
+    .head::before, .row::before {
+      content: '';
+      text-align: center;
+      font-weight: 700;
+      border-right: 1px solid var(--border);
+    }
+
+    .row.trusted { background: #e5e7eb; }
+    .row.trusted:hover { background: #d1d5db; }
+    .row.trusted::before { content: '✓'; }
+
+    /* declared after trusted and before suspicious: a suspicious symbol wins over the cross */
+    .row.missing::before { content: '✗'; }
+
+    /* Suspicious levels differ by lightness (dark / medium / pale), not only by hue. */
+    .row[data-sus="3"] { background: #b91c1c; color: #fff; }
+    .row[data-sus="3"]:hover { background: #991b1b; }
+    .row[data-sus="3"]::before { content: '!!!'; }
+
+    .row[data-sus="2"] { background: #f97316; color: #111827; }
+    .row[data-sus="2"]:hover { background: #ea580c; }
+    .row[data-sus="2"]::before { content: '!!'; }
+
+    .row[data-sus="1"] { background: #fed7aa; color: #111827; }
+    .row[data-sus="1"]:hover { background: #fdba74; }
+    .row[data-sus="1"]::before { content: '!'; }
+
+    /* dark text so the highlight stays readable on red rows too */
+    .row mark { background: #fde047; color: #111827; }
+
+    .row.selected {
+      outline: 2px solid var(--accent);
+      outline-offset: -2px;
+    }
+
+    .row > div {
+      padding: 0 8px;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      border-right: 1px solid #eef0f2;
+    }
+
+    .overlay {
+      position: fixed;
+      inset: 0;
+      display: none;
+      align-items: center;
+      justify-content: center;
+      background: rgba(17, 24, 39, 0.45);
+      z-index: 10;
+    }
+
+    #loaderText { color: #fff; }
+
+    .detail-panel {
+      width: min(1100px, 92vw);
+      max-height: 86vh;
+      overflow: auto;
+      padding: 16px;
+      background: #fff;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+    }
+
+    .menu {
+      position: fixed;
+      display: none;
+      z-index: 20;
+      padding: 4px;
+      background: #fff;
+      border: 1px solid var(--border);
+      border-radius: 4px;
+      box-shadow: 0 4px 12px rgba(0, 0, 0, 0.15);
+    }
+
+    .menu button {
+      display: block;
+      width: 100%;
+      text-align: left;
+      border: none;
+      border-radius: 2px;
+      background: none;
+    }
+
+    .menu button:hover { background: #e5e7eb; }
+
+    .detail-close { float: right; }
+
+    #detailList {
+      display: grid;
+      grid-template-columns: max-content 1fr max-content;
+      gap: 6px 12px;
+      clear: both;
+      padding-top: 8px;
+    }
+
+    .d-name { color: var(--muted); font-weight: 600; }
+
+    .d-value {
+      white-space: pre-wrap;
+      word-break: break-all;
+      font-family: Consolas, monospace;
+      user-select: text;
+    }
+  </style>
+</head>
+<body>
+  <div class="author"><b>LReader</b> | Author : LeoSecTools (<a href="https://github.com/LeoSecTools" target="_blank" rel="noopener">https://github.com/LeoSecTools</a>)</div>
+
+  <div class="toolbar">
+    <input type="file" id="csvFile" accept=".csv,text/csv" multiple hidden />
+    <button id="openBtn" type="button">Open CSV</button>
+    <button id="resetBtn" type="button">↺ Reset filters</button>
+    <button id="trustedBtn" type="button">✓ Show trusted</button>
+    <button id="hiddenBtn" type="button" disabled>Show hidden columns</button>
+    <span class="hint">Drop CSV files on the page • Click header: sort • Double-click row: details</span>
+    <span id="status"></span>
+  </div>
+
+  <div class="tabs" id="tabs"></div>
+
+  <div id="grid">
+    <div class="head" id="head"></div>
+    <div id="body"></div>
+  </div>
+
+  <div class="overlay" id="loader"><span id="loaderText">Loading...</span></div>
+
+  <div class="menu" id="menu">
+    <button id="detailsBtn" type="button">Details</button>
+    <button id="copyRowBtn" type="button">Copy row</button>
+  </div>
+
+  <div class="overlay" id="detail">
+    <div class="detail-panel">
+      <button class="detail-close" id="detailClose" type="button">✕</button>
+      <button id="copyAllBtn" type="button">Copy all to clipboard</button>
+      <div id="detailList"></div>
+    </div>
+  </div>
+
+  <script>
+    // Report generation: the tool replaces the marker below (comment + empty array) with a JSON array
+    // [{"name": "persistences.csv", "content": "<csv text>"}, ...], with every "</" escaped as "<\/".
+    // When files are embedded, they open as tabs at startup.
+    const EMBEDDED_FILES = /*LREADER_DATA*/[];
+  </script>
+
+  <script>
+    const ROW_H = 24;
+
+    const fileInput = document.getElementById('csvFile');
+    const resetBtn = document.getElementById('resetBtn');
+    const statusEl = document.getElementById('status');
+    const grid = document.getElementById('grid');
+    const headEl = document.getElementById('head');
+    const bodyEl = document.getElementById('body');
+    const loader = document.getElementById('loader');
+    const loaderText = document.getElementById('loaderText');
+    const detail = document.getElementById('detail');
+    const detailList = document.getElementById('detailList');
+    const copyAllBtn = document.getElementById('copyAllBtn');
+    const tabsEl = document.getElementById('tabs');
+
+    // One tab per CSV: { file, state }. state holds the tab's view variables while another tab is active.
+    let tabs = [];
+    let activeTab = -1;
+
+    let fileName = '';
+    let headers = [];
+    let rows = [];
+    let order = [];   // row indexes in the current sort order
+    let view = [];    // displayed row indexes (filtered order)
+    let lower = [];   // lowercase values per column, computed on the first filter on that column
+    let trusted = []; // true when a cell of the row starts with "Trusted :" (considered safe)
+    let missing = []; // true when a cell of the row is exactly "File not found" (any case)
+    let suspicious = []; // per row: 0 = none, 1 = low, 2 = medium, 3 = high (highest level among its cells)
+    // Cell prefixes and their level. "Suspicious :" (no level) is treated as high.
+    const SUSPICIOUS_LEVELS = [
+      ['Suspicious (High)', 3],
+      ['Suspicious (Medium)', 2],
+      ['Suspicious (Low)', 1],
+      ['Suspicious :', 3]
+    ];
+    let showTrusted = false;
+    // Hidden by default: columns whose CSV name starts with "_" (chosen by the tool) and columns empty on every row.
+    let hidden = [];      // per column: true when hidden by default
+    let showHidden = false;
+    let cols = [];        // indexes of the displayed columns, in file order
+    let filters = [];
+    let widths = [];      // per column index, in px after a manual resize (null = automatic widths)
+    let autoFitted = []; // per column: { before, after } widths of the last double-click fit
+    let fits = [];       // per column: px width of its longest value (used while widths === null)
+    const MAX_AUTO_W = 350; // ~50 characters: cap of the automatic width, except for the last column
+    let labels = [];
+    let sortCol = -1;
+    let sortDir = 0;
+    let selected = -1;    // last clicked row: start of a Shift+click block, kept centered by filtering
+    let picked = new Set(); // all selected rows (Ctrl+click, Shift+click)
+    let marks = [];       // per column: lowercase filter text highlighted in the cells
+    let filterTimer = null;
+    let renderPending = false;
+    const pool = [];
+    const collator = new Intl.Collator('en', { numeric: true, sensitivity: 'base' });
+
+    document.getElementById('openBtn').addEventListener('click', () => fileInput.click());
+
+    fileInput.addEventListener('change', () => {
+      openFiles(fileInput.files);
+      // allows reopening the same file
+      fileInput.value = '';
+    });
+
+    window.addEventListener('dragover', e => e.preventDefault());
+    window.addEventListener('drop', e => {
+      e.preventDefault();
+      openFiles(e.dataTransfer.files);
+    });
+
+    resetBtn.addEventListener('click', () => {
+      headEl.querySelectorAll('.filter').forEach(input => { input.value = ''; });
+      filters = headers.map(() => '');
+      applyFilters();
+    });
+
+    const trustedBtn = document.getElementById('trustedBtn');
+    trustedBtn.addEventListener('click', () => {
+      showTrusted = !showTrusted;
+      trustedBtn.textContent = showTrusted ? '✓ Hide trusted' : '✓ Show trusted';
+      fits = [];
+      fillFits();
+      applyWidths();
+      applyFilters();
+    });
+
+    const hiddenBtn = document.getElementById('hiddenBtn');
+    hiddenBtn.addEventListener('click', () => {
+      showHidden = !showHidden;
+      resetColumns();
+      buildHeader();
+      bodyEl.innerHTML = '';
+      pool.length = 0;
+      applyWidths();
+      applyFilters();
+    });
+
+    if (EMBEDDED_FILES.length > 0) {
+      openFiles(EMBEDDED_FILES.map(f => new File([f.content], f.name)));
+    }
+
+    grid.addEventListener('scroll', scheduleRender);
+    window.addEventListener('resize', scheduleRender);
+
+    // Column borders in the rows act like the header resizer (drag, double-click), within the same ±4 px.
+    function edgeCol(e) {
+      const ths = headEl.children;
+      for (let k = 0; k < ths.length; k++) {
+        if (Math.abs(ths[k].getBoundingClientRect().right - e.clientX) <= 4) return cols[k];
+      }
+      return -1;
+    }
+
+    bodyEl.addEventListener('mousemove', e => {
+      bodyEl.classList.toggle('col-edge', edgeCol(e) >= 0);
+    });
+
+    bodyEl.addEventListener('mousedown', e => {
+      const c = edgeCol(e);
+      if (e.button === 0 && c >= 0) startResize(e, c);
+      else if (e.shiftKey) e.preventDefault(); // Shift+click would also select page text
+    });
+
+    bodyEl.addEventListener('click', e => {
+      const rowEl = e.target.closest('.row');
+      if (!rowEl || edgeCol(e) >= 0) return;
+      const i = Number(rowEl.dataset.i);
+      const from = view.indexOf(selected);
+      if (e.shiftKey && from !== -1) {
+        // block between the last clicked row and this one, in display order; the last clicked row stays the start
+        const to = view.indexOf(i);
+        picked = new Set(view.slice(Math.min(from, to), Math.max(from, to) + 1));
+      } else {
+        if (e.ctrlKey) {
+          if (picked.has(i)) picked.delete(i); else picked.add(i);
+        } else {
+          picked = new Set([i]);
+        }
+        selected = i;
+      }
+      render();
+    });
+
+    bodyEl.addEventListener('dblclick', e => {
+      const c = edgeCol(e);
+      if (c >= 0) { autoFit(c); return; }
+      const rowEl = e.target.closest('.row');
+      if (rowEl) showDetail(Number(rowEl.dataset.i));
+    });
+
+    document.getElementById('detailClose').addEventListener('click', () => { detail.style.display = 'none'; });
+    detail.addEventListener('click', e => { if (e.target === detail) detail.style.display = 'none'; });
+    document.addEventListener('keydown', e => {
+      if (e.key !== 'Escape') return;
+      detail.style.display = 'none';
+      menu.style.display = 'none';
+    });
+
+    // Right-click menu on a row
+    const menu = document.getElementById('menu');
+    let menuRow = -1;
+
+    bodyEl.addEventListener('contextmenu', e => {
+      const rowEl = e.target.closest('.row');
+      if (!rowEl) return;
+      e.preventDefault();
+      menuRow = Number(rowEl.dataset.i);
+      // right-click inside the selection keeps it, outside it selects only this row
+      if (!picked.has(menuRow)) {
+        picked = new Set([menuRow]);
+        selected = menuRow;
+      }
+      copyRowBtn.textContent = picked.size > 1 ? `Copy ${picked.size} selected rows` : 'Copy row';
+      render();
+      menu.style.left = e.clientX + 'px';
+      menu.style.top = e.clientY + 'px';
+      menu.style.display = 'block';
+    });
+
+    document.getElementById('detailsBtn').addEventListener('click', () => showDetail(menuRow));
+
+    // Tab-separated so it pastes into Excel one value per cell; tabs and line breaks inside values would split cells.
+    // One line per row, in display order.
+    const copyRowBtn = document.getElementById('copyRowBtn');
+    copyRowBtn.addEventListener('click', () => {
+      const lines = view.filter(i => picked.has(i)).map(i => rows[i].map(v => v.replace(/[\t\r\n]+/g, ' ')).join('\t'));
+      navigator.clipboard.writeText(lines.join('\r\n'));
+    });
+
+    document.addEventListener('click', () => { menu.style.display = 'none'; });
+    grid.addEventListener('scroll', () => { menu.style.display = 'none'; });
+
+    function openFiles(fileList) {
+      const files = [...fileList]
+        .filter(f => f.name.toLowerCase().endsWith('.csv'))
+        .sort((a, b) => collator.compare(a.name, b.name));
+      if (files.length === 0) {
+        alert('No CSV file found.');
+        return;
+      }
+
+      tabs = files.map(file => ({ file, state: null }));
+      activeTab = -1;
+      tabsEl.innerHTML = '';
+      tabs.forEach((tab, k) => {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'tab';
+        btn.textContent = tab.file.name;
+        btn.addEventListener('click', () => switchTab(k));
+        tabsEl.appendChild(btn);
+      });
+      switchTab(0);
+    }
+
+    // A file is read and parsed only the first time its tab is shown.
+    async function switchTab(k) {
+      if (k === activeTab) return;
+      if (activeTab !== -1) {
+        tabs[activeTab].state = {
+          headers, rows, order, lower, trusted, missing, suspicious, hidden, cols, filters, widths, autoFitted, fits,
+          sortCol, sortDir, selected, picked, scrollTop: grid.scrollTop, showHidden, showTrusted
+        };
+      }
+      activeTab = k;
+      [...tabsEl.children].forEach((btn, j) => btn.classList.toggle('active', j === k));
+
+      const tab = tabs[k];
+      fileName = tab.file.name;
+      let scrollTop = null;
+      if (tab.state) {
+        ({ headers, rows, order, lower, trusted, missing, suspicious, hidden, cols, filters, widths, autoFitted, fits, sortCol, sortDir, selected, picked, scrollTop } = tab.state);
+        // hidden columns were toggled while this tab was not shown
+        // trusted rows were shown or hidden while this tab was not shown: measure again
+        if (tab.state.showTrusted !== showTrusted) fits = [];
+        if (tab.state.showHidden !== showHidden) resetColumns();
+        else {
+          fillFits();
+          updateHiddenBtn();
+        }
+      } else {
+        await loadFile(tab.file);
+      }
+
+      buildHeader();
+      bodyEl.innerHTML = '';
+      pool.length = 0;
+      applyWidths();
+      applyFilters();
+      if (scrollTop !== null) {
+        grid.scrollTop = scrollTop;
+        render();
+      }
+    }
+
+    async function loadFile(file) {
+      loaderText.textContent = 'Reading ' + file.name + '...';
+      loader.style.display = 'flex';
+
+      let parsed = [];
+      try {
+        let text = await file.text();
+        // let the loader paint before the blocking parse
+        await new Promise(resolve => setTimeout(resolve, 20));
+
+        if (text.charCodeAt(0) === 0xFEFF) text = text.slice(1);
+
+        const lineEnd = text.search(/[\r\n]/);
+        const firstLine = lineEnd === -1 ? text : text.slice(0, lineEnd);
+        const delim = firstLine.split(';').length > firstLine.split(',').length ? ';' : ',';
+
+        parsed = parseCSV(text, delim);
+        if (parsed.length === 0) alert('Empty or unreadable CSV: ' + file.name);
+      } catch {
+        alert('Error reading the file: ' + file.name);
+      }
+      loader.style.display = 'none';
+
+      const rawHeaders = parsed[0] || [];
+      rows = parsed.slice(1);
+      hidden = rawHeaders.map((h, c) =>
+        h.startsWith('_') || (rows.length > 0 && rows.every(r => !(r[c] || '').trim())));
+      // the "_" prefix is only a marker for the reader: the column is displayed without it
+      headers = rawHeaders.map(h => h.startsWith('_') ? h.slice(1) : h);
+      order = rows.map((_, i) => i);
+      trusted = rows.map(r => r.some(v => v.startsWith('Trusted :')));
+      missing = rows.map(r => r.some(v => v.toLowerCase() === 'file not found'));
+      suspicious = rows.map(r => {
+        let level = 0;
+        for (const v of r) {
+          if (!v.startsWith('Suspicious')) continue;
+          for (const [prefix, l] of SUSPICIOUS_LEVELS) {
+            if (v.startsWith(prefix) && l > level) level = l;
+          }
+        }
+        return level;
+      });
+      lower = [];
+      filters = headers.map(() => '');
+      sortCol = -1;
+      sortDir = 0;
+      selected = -1;
+      picked = new Set();
+      fits = [];
+      resetColumns();
+    }
+
+    // Recomputes the displayed columns and goes back to automatic widths.
+    // Filters on columns that become hidden are cleared, so no invisible filter stays active.
+    function resetColumns() {
+      cols = headers.map((_, c) => c).filter(c => showHidden || !hidden[c]);
+      hidden.forEach((h, c) => { if (h && !showHidden) filters[c] = ''; });
+      widths = null;
+      autoFitted = [];
+      fillFits();
+      updateHiddenBtn();
+    }
+
+    // Measures the displayed columns not measured yet, on the rows shown by the trusted setting.
+    // Text filters are ignored so the columns do not change width while typing.
+    function fillFits() {
+      const indexes = showTrusted ? order : order.filter(i => !trusted[i]);
+      for (const c of cols) {
+        if (fits[c] === undefined) fits[c] = measureColumn(c, indexes);
+      }
+    }
+
+    function updateHiddenBtn() {
+      const count = hidden.filter(Boolean).length;
+      hiddenBtn.textContent = `${showHidden ? 'Hide' : 'Show'} hidden columns (${count})`;
+      hiddenBtn.disabled = count === 0;
+    }
+
+    function parseCSV(text, delim) {
+      const rows = [];
+      const n = text.length;
+      const D = delim.charCodeAt(0);
+      let row = [];
+      let i = 0;
+
+      while (i < n) {
+        let value;
+        if (text.charCodeAt(i) === 34) {
+          let j = i + 1;
+          while (true) {
+            j = text.indexOf('"', j);
+            if (j === -1) { j = n; break; }
+            if (text.charCodeAt(j + 1) === 34) { j += 2; continue; }
+            break;
+          }
+          value = text.slice(i + 1, j).replace(/""/g, '"');
+          i = j + 1;
+        } else {
+          value = '';
+        }
+
+        // unquoted part (or malformed text after a closing quote)
+        let j = i;
+        while (j < n) {
+          const c = text.charCodeAt(j);
+          if (c === D || c === 10 || c === 13) break;
+          j++;
+        }
+        if (j > i) value += text.slice(i, j);
+        i = j;
+        row.push(value);
+
+        const c = text.charCodeAt(i);
+        if (c === D) {
+          i++;
+          if (i === n) row.push('');
+          if (i < n) continue;
+        } else {
+          if (c === 13 && text.charCodeAt(i + 1) === 10) i++;
+          i++;
+        }
+        if (!(row.length === 1 && row[0] === '')) rows.push(row);
+        row = [];
+      }
+
+      return rows;
+    }
+
+    function buildHeader() {
+      headEl.innerHTML = '';
+      labels = [];
+
+      cols.forEach(c => {
+        const th = document.createElement('div');
+        th.className = 'th';
+
+        const label = document.createElement('span');
+        label.className = 'th-label';
+        label.textContent = sortLabel(c);
+        label.title = headers[c];
+        label.addEventListener('click', () => sortBy(c));
+        labels[c] = label;
+
+        const input = document.createElement('input');
+        input.className = 'filter';
+        input.placeholder = 'Filter...';
+        input.value = filters[c];
+        input.addEventListener('input', () => {
+          filters[c] = input.value;
+          clearTimeout(filterTimer);
+          filterTimer = setTimeout(applyFilters, 120);
+        });
+
+        const resizer = document.createElement('div');
+        resizer.className = 'resizer';
+        resizer.addEventListener('mousedown', e => startResize(e, c));
+        resizer.addEventListener('dblclick', () => autoFit(c));
+
+        th.append(label, input, resizer);
+        headEl.appendChild(th);
+      });
+    }
+
+    // widths === null: automatic widths. Each column wants its fitted width (fits). When they do not all fit on
+    // screen, the grid gives the space equally to every column until each reaches its fitted width: short columns
+    // (VT_Score...) stay whole and only the long ones are shrunk. Leftover space stays empty on the right.
+    // After a manual resize, widths holds pixel values (horizontal scroll may appear).
+    function applyWidths() {
+      let total = '100%';
+      if (widths === null) {
+        const tracks = cols.map(c => `minmax(40px, ${Math.min(fits[c], MAX_AUTO_W)}px)`);
+        // The last column is shown in full (capped at half the screen) and is never shrunk: the others give way first.
+        if (cols.length) tracks[tracks.length - 1] = `min(${fits[cols[cols.length - 1]]}px, 50%)`;
+        grid.style.setProperty('--cols', 'var(--status-w) ' + tracks.join(' '));
+      } else {
+        const px = cols.map(c => widths[c]);
+        grid.style.setProperty('--cols', 'var(--status-w) ' + px.map(w => w + 'px').join(' '));
+        total = `calc(var(--status-w) + ${px.reduce((a, b) => a + b, 0)}px)`;
+      }
+      headEl.style.width = total;
+      bodyEl.style.width = total;
+    }
+
+    // Switches from automatic widths to pixel widths, keeping the current on-screen widths.
+    function freezeWidths() {
+      if (widths !== null) return;
+      widths = [];
+      [...headEl.children].forEach((th, k) => { widths[cols[k]] = th.offsetWidth; });
+    }
+
+    function startResize(e, c) {
+      e.preventDefault();
+      freezeWidths();
+      const startX = e.pageX;
+      const startWidth = widths[c];
+
+      function onMove(ev) {
+        widths[c] = Math.max(40, startWidth + ev.pageX - startX);
+        applyWidths();
+      }
+      function onUp() {
+        document.removeEventListener('mousemove', onMove);
+        document.removeEventListener('mouseup', onUp);
+      }
+      document.addEventListener('mousemove', onMove);
+      document.addEventListener('mouseup', onUp);
+    }
+
+    // Fits the column to its longest displayed value (or its title), measured with the page font.
+    function autoFit(c) {
+      freezeWidths();
+
+      // Second double-click on a column still at its fitted width: back to its previous width.
+      const fit = autoFitted[c];
+      if (fit && widths[c] === fit.after) {
+        widths[c] = fit.before;
+        autoFitted[c] = null;
+        applyWidths();
+        return;
+      }
+
+      const after = measureColumn(c, view);
+      autoFitted[c] = { before: widths[c], after };
+      widths[c] = after;
+      applyWidths();
+    }
+
+    // Width in px needed to show the column title and every value of the given rows, with the page font.
+    // 20 px = horizontal padding and border of a cell.
+    function measureColumn(c, indexes) {
+      const cs = getComputedStyle(document.body);
+      const ctx = document.createElement('canvas').getContext('2d');
+
+      ctx.font = `600 ${cs.fontSize} ${cs.fontFamily}`;
+      let max = ctx.measureText(sortLabel(c)).width + 20;
+
+      let longest = 0;
+      for (const i of indexes) {
+        const v = rows[i][c];
+        if (v && v.length > longest) longest = v.length;
+      }
+
+      // Speed: text measuring is slow, so only values close to the longest one (in characters) are measured;
+      // a value 40% shorter is in practice never the widest.
+      const minLength = longest * 0.6;
+      ctx.font = `${cs.fontSize} ${cs.fontFamily}`;
+      for (const i of indexes) {
+        const v = rows[i][c];
+        if (!v || v.length < minLength) continue;
+        const w = ctx.measureText(v).width + 20;
+        if (w > max) max = w;
+      }
+
+      return Math.ceil(max);
+    }
+
+    // 3 clicks: ascending, descending, back to file order
+    function sortBy(c) {
+      if (sortCol !== c) { sortCol = c; sortDir = 1; }
+      else if (sortDir === 1) sortDir = -1;
+      else { sortCol = -1; sortDir = 0; }
+
+      order = rows.map((_, i) => i);
+      if (sortCol !== -1) {
+        const keys = rows.map(r => r[sortCol] || '');
+        order.sort((a, b) => sortDir * collator.compare(keys[a], keys[b]));
+      }
+
+      labels.forEach((label, k) => { label.textContent = sortLabel(k); });
+      applyFilters();
+    }
+
+    function sortLabel(k) {
+      return headers[k] + (k === sortCol ? (sortDir === 1 ? ' ▲' : ' ▼') : '');
+    }
+
+    function applyFilters() {
+      const cols = [];
+      const vals = [];
+      marks = filters.map(f => f.toLowerCase().trim());
+      filters.forEach((f, c) => {
+        const value = marks[c];
+        if (!value) return;
+        if (!lower[c]) lower[c] = rows.map(r => (r[c] || '').toLowerCase());
+        cols.push(lower[c]);
+        vals.push(value);
+      });
+
+      if (cols.length === 0 && showTrusted) {
+        view = order;
+      } else {
+        view = [];
+        for (const i of order) {
+          if (!showTrusted && trusted[i]) continue;
+          let ok = true;
+          for (let k = 0; k < cols.length; k++) {
+            if (!cols[k][i].includes(vals[k])) { ok = false; break; }
+          }
+          if (ok) view.push(i);
+        }
+      }
+
+      bodyEl.style.height = view.length * ROW_H + 'px';
+      const pos = selected === -1 ? -1 : view.indexOf(selected);
+      grid.scrollTop = pos === -1 ? 0 : pos * ROW_H - grid.clientHeight / 2;
+      statusEl.textContent = `${view.length} / ${rows.length} rows • ${fileName}`;
+      render();
+    }
+
+    function scheduleRender() {
+      if (renderPending) return;
+      renderPending = true;
+      requestAnimationFrame(render);
+    }
+
+    // Only visible rows exist in the DOM: a pool of row elements is reused on scroll.
+    function render() {
+      renderPending = false;
+      const first = Math.floor(grid.scrollTop / ROW_H);
+      const count = Math.ceil(grid.clientHeight / ROW_H) + 1;
+
+      while (pool.length < count) {
+        const rowEl = document.createElement('div');
+        rowEl.className = 'row';
+        for (let k = 0; k < cols.length; k++) rowEl.appendChild(document.createElement('div'));
+        bodyEl.appendChild(rowEl);
+        pool.push(rowEl);
+      }
+
+      for (let k = 0; k < pool.length; k++) {
+        const rowEl = pool[k];
+        const pos = first + k;
+        if (k >= count || pos >= view.length) {
+          rowEl.style.display = 'none';
+          continue;
+        }
+        const i = view[pos];
+        const r = rows[i];
+        rowEl.style.display = '';
+        rowEl.style.top = pos * ROW_H + 'px';
+        rowEl.dataset.i = i;
+        rowEl.classList.toggle('selected', picked.has(i));
+        rowEl.classList.toggle('trusted', trusted[i]);
+        rowEl.classList.toggle('missing', missing[i]);
+        rowEl.dataset.sus = suspicious[i];
+        const cells = rowEl.children;
+        for (let k = 0; k < cells.length; k++) {
+          const cell = cells[k];
+          const v = r[cols[k]] ?? '';
+          const m = marks[cols[k]];
+          // rebuild the cell only when its value or its highlighted text changed
+          const key = m ? m + '\u0000' + v : v;
+          if (cell.key === key) continue;
+          cell.key = key;
+          if (!m) { cell.textContent = v; continue; }
+
+          // every occurrence of the filter text, case-insensitive, shown in a yellow <mark>
+          cell.textContent = '';
+          const low = v.toLowerCase();
+          let start = 0, at;
+          while ((at = low.indexOf(m, start)) !== -1) {
+            const mark = document.createElement('mark');
+            mark.textContent = v.slice(at, at + m.length);
+            cell.append(v.slice(start, at), mark);
+            start = at + m.length;
+          }
+          cell.append(v.slice(start));
+        }
+      }
+    }
+
+    function showDetail(i) {
+      detailList.innerHTML = '';
+      headers.forEach((h, c) => {
+        const v = rows[i][c] ?? '';
+
+        const name = document.createElement('div');
+        name.className = 'd-name';
+        name.textContent = h;
+
+        const value = document.createElement('div');
+        value.className = 'd-value';
+        value.textContent = v;
+
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.textContent = 'Copy';
+        btn.addEventListener('click', () => {
+          navigator.clipboard.writeText(v).then(() => { btn.textContent = 'Copied'; });
+        });
+
+        detailList.append(name, value, btn);
+      });
+
+      // one "column: value" line per field, readable when pasted into a ticket or a report
+      copyAllBtn.textContent = 'Copy all to clipboard';
+      copyAllBtn.onclick = () => {
+        const text = headers.map((h, c) => `${h}: ${rows[i][c] ?? ''}`).join('\r\n');
+        navigator.clipboard.writeText(text).then(() => { copyAllBtn.textContent = 'Copied'; });
+      };
+      detail.style.display = 'flex';
+    }
+  </script>
+</body>
+</html>

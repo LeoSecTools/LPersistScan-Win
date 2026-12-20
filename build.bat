@@ -1,7 +1,8 @@
 @echo off
 rem Builds Release\LPersistScan-Win\LPersistScan-Win.exe in a clean venv (Python 3.11), then the release zip
 cd /d "%~dp0"
-set VERSION=1.0.0
+rem Version: single source in the script (line VERSION = "x.y.z")
+for /f "tokens=2 delims==# " %%v in ('findstr /b /c:"VERSION =" LPersistScan-Win.py') do set VERSION=%%~v
 
 if not exist venv (
     py -3.11 -m venv venv
@@ -25,6 +26,7 @@ rem otherwise access violation at startup. Bundle the Windows one, so the exe do
 for %%f in (msvcp140.dll vcruntime140.dll vcruntime140_1.dll) do copy /Y "%SystemRoot%\System32\%%f" Release\LPersistScan-Win\_internal\ >nul
 
 copy /Y lolbas.json Release\LPersistScan-Win\ >nul
+copy /Y LReader.html Release\LPersistScan-Win\ >nul
 if not exist Release\LPersistScan-Win\config.ini copy config.ini.example Release\LPersistScan-Win\config.ini >nul
 echo Build OK : Release\LPersistScan-Win\LPersistScan-Win.exe
 
